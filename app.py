@@ -1,330 +1,692 @@
-# ============================================================
-# Pencarian Ruang Kelas Kosong POLINES
-# Streamlit + SQLite — Kelompok 2 (tanpa login)
-# Data: simulasi, bukan data resmi POLINES
-# ============================================================
-import sqlite3
-from datetime import date, time
-import pandas as pd
 import streamlit as st
+from datetime import date, time
 
-DB_PATH = "ruang_kelas.db"
+# =====================================
+# KONFIGURASI HALAMAN
+# =====================================
+st.set_page_config(
+    page_title="Pencarian Ruang Kelas UNITY",
+    page_icon="🏫",
+    layout="wide"
+)
 
-# ---------------- Database ----------------
-def get_conn():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-def init_db():
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.executescript("""
-    CREATE TABLE IF NOT EXISTS gedung (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nama_gedung TEXT UNIQUE NOT NULL,
-        lokasi TEXT
-    );
-    CREATE TABLE IF NOT EXISTS ruang_kelas (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        kode_ruang TEXT UNIQUE NOT NULL,
-        nama_ruang TEXT,
-        kapasitas INTEGER NOT NULL,
-        lantai INTEGER NOT NULL,
-        gedung_id INTEGER NOT NULL REFERENCES gedung(id) ON DELETE CASCADE
-    );
-    CREATE TABLE IF NOT EXISTS dosen (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nama_dosen TEXT UNIQUE NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS jadwal_kuliah (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        mata_kuliah TEXT NOT NULL,
-        hari TEXT NOT NULL,
-        jam_mulai TEXT NOT NULL,
-        jam_selesai TEXT NOT NULL,
-        dosen_id INTEGER NOT NULL REFERENCES dosen(id),
-        ruang_id INTEGER NOT NULL REFERENCES ruang_kelas(id)
-    );
-    CREATE TABLE IF NOT EXISTS pengguna (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nama TEXT NOT NULL,
-        peran TEXT DEFAULT 'mahasiswa'
-    );
-    CREATE TABLE IF NOT EXISTS pencarian_kelas (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        tanggal_pencarian TEXT,
-        gedung_id INTEGER,
-        lantai INTEGER,
-        jam_mulai TEXT,
-        jam_selesai TEXT,
-        kapasitas_min INTEGER,
-        jumlah_hasil INTEGER,
-        waktu_pencarian TEXT
-    );
-    """)
-    conn.commit()
-
-    # --- Data contoh (sesuai PDF: 3 gedung, 24 ruang, 10 dosen, 5 jadwal, 1 pengguna) ---
-    gedung = [
-        ("Gedung A", "Sayap Barat Kampus"),
-        ("Gedung B", "Sayap Timur Kampus"),
-        ("Gedung C", "Gedung Tengah Kampus"),
-    ]
-    for g, l in gedung:
-        cur.execute("INSERT OR IGNORE INTO gedung (nama_gedung, lokasi) VALUES (?,?)", (g, l))
-    conn.commit()
-
-    gmap = {r["nama_gedung"]: r["id"] for r in conn.execute("SELECT * FROM gedung")}
-    if conn.execute("SELECT COUNT(*) c FROM ruang_kelas").fetchone()["c"] == 0:
-        # A: 9 ruang (A101..A301), B: 8 ruang (B101..B204), C: 7 ruang (C101..C203)
-        ruang = []
-        for lantai in (1, 2, 3):
-            for i in (1, 2, 3):
-                ruang.append((f"A{lantai}0{i}", f"Ruang A{lantai}0{i}", 20 + lantai * 5 + i * 2, lantai, gmap["Gedung A"]))
-        for lantai in (1, 2):
-            for i in (1, 2, 3, 4):
-                ruang.append((f"B{lantai}0{i}", f"Ruang B{lantai}0{i}", 18 + lantai * 4 + i * 3, lantai, gmap["Gedung B"]))
-        for lantai in (1, 2):
-            for i in (1, 2, 3):
-                ruang.append((f"C{lantai}0{i}", f"Ruang C{lantai}0{i}", 22 + lantai * 3 + i * 2, lantai, gmap["Gedung C"]))
-        # 1 ruang lagi Gedung C lantai 3 supaya total 24: 9+8+7
-        ruang.append(("C301", "Ruang C301", 30, 3, gmap["Gedung C"]))
-        cur.executemany(
-            "INSERT OR IGNORE INTO ruang_kelas (kode_ruang, nama_ruang, kapasitas, lantai, gedung_id) VALUES (?,?,?,?,?)",
-            ruang,
-        )
-        conn.commit()
-
-    if conn.execute("SELECT COUNT(*) c FROM dosen").fetchone()["c"] == 0:
-        for huruf in "ABCDEFGHIJ":
-            cur.execute("INSERT OR IGNORE INTO dosen (nama_dosen) VALUES (?)", (f"Dosen {huruf}",))
-        conn.commit()
-
-    dmap = {r["nama_dosen"]: r["id"] for r in conn.execute("SELECT * FROM dosen")}
-    rmap = {r["kode_ruang"]: r["id"] for r in conn.execute("SELECT * FROM ruang_kelas")}
-    if conn.execute("SELECT COUNT(*) c FROM jadwal_kuliah").fetchone()["c"] == 0:
-        jadwal = [
-            ("Pengantar Bisnis", "Senin", "08:00", "10:00", dmap["Dosen A"], rmap["A101"]),
-            ("Manajemen", "Senin", "10:00", "12:00", dmap["Dosen B"], rmap["A102"]),
-            ("Administrasi Bisnis", "Selasa", "08:00", "12:00", dmap["Dosen C"], rmap["B101"]),
-            ("Komunikasi Bisnis", "Rabu", "13:00", "15:00", dmap["Dosen A"], rmap["A201"]),
-            ("Kewirausahaan", "Kamis", "09:00", "11:00", dmap["Dosen B"], rmap["C101"]),
-        ]
-        cur.executemany(
-            "INSERT INTO jadwal_kuliah (mata_kuliah, hari, jam_mulai, jam_selesai, dosen_id, ruang_id) VALUES (?,?,?,?,?,?)",
-            jadwal,
-        )
-        conn.commit()
-
-    if conn.execute("SELECT COUNT(*) c FROM pengguna").fetchone()["c"] == 0:
-        cur.execute("INSERT INTO pengguna (nama, peran) VALUES (?,?)", ("Contoh Pengguna", "mahasiswa"))
-        conn.commit()
-    conn.close()
-
-# ---------------- Helper pencarian ----------------
-HARI_ID = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
-
-def cari_ruang_kosong(gedung_id=None, lantai=None, tgl=None, jam_mulai="10:00", jam_selesai="12:00", kap_min=0):
-    """Ruaangan ditampilkan jika tidak ada jadwal bentrok.
-    Bentrok: jam_mulai < selesai_jadwal DAN jam_selesai > mulai_jadwal (tepat bersebelahan = tidak bentrok)."""
-    conn = get_conn()
-    hari = HARI_ID[tgl.weekday()] if tgl else None
-    query = """
-        SELECT r.kode_ruang, r.nama_ruang, r.kapasitas, r.lantai, g.nama_gedung
-        FROM ruang_kelas r JOIN gedung g ON g.id = r.gedung_id
-        WHERE r.kapasitas >= ?
-          AND NOT EXISTS (
-            SELECT 1 FROM jadwal_kuliah j
-            WHERE j.ruang_id = r.id AND j.hari = ?
-              AND ? < j.jam_selesai AND ? > j.jam_mulai
-          )
+st.markdown(
     """
-    params = [kap_min, hari, jam_mulai, jam_selesai]
-    if gedung_id:
-        query += " AND r.gedung_id = ?"; params.append(gedung_id)
-    if lantai:
-        query += " AND r.lantai = ?"; params.append(lantai)
-    query += " ORDER BY g.nama_gedung, r.lantai, r.kode_ruang"
-    df = pd.read_sql_query(query, conn, params=params)
-    conn.close()
-    return df
+    <style>
+    [data-testid="stAppViewContainer"] {
+        background: linear-gradient(180deg, #f4f7fb 0%, #ffffff 280px);
+    }
+    [data-testid="stHeader"] { background: transparent; }
+    [data-testid="stMainBlockContainer"] {
+        max-width: 1280px;
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+    }
+    [data-testid="stSidebar"] {
+        background: #101828;
+    }
+    [data-testid="stSidebar"] * { color: #f2f4f7; }
+    [data-testid="stSidebar"] [data-testid="stRadio"] label {
+        border-radius: 8px;
+        padding: 0.25rem 0.4rem;
+    }
+    [data-testid="stMetric"] {
+        background: #ffffff;
+        border: 1px solid #e4e7ec;
+        border-radius: 14px;
+        padding: 1rem 1.15rem;
+        box-shadow: 0 2px 8px rgba(16, 24, 40, 0.04);
+    }
+    .stButton > button[kind="primary"] {
+        border-radius: 10px;
+        font-weight: 600;
+    }
+    [data-testid="stDataFrame"] {
+        border: 1px solid #e4e7ec;
+        border-radius: 12px;
+        overflow: hidden;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
 
-def simpan_pencarian(gedung_id, lantai, tgl, jam_mulai, jam_selesai, kap_min, jumlah):
-    conn = get_conn()
-    conn.execute(
-        "INSERT INTO pencarian_kelas (tanggal_pencarian, gedung_id, lantai, jam_mulai, jam_selesai, kapasitas_min, jumlah_hasil, waktu_pencarian) "
-        "VALUES (?,?,?,?,?,?,?, datetime('now','localtime'))",
-        (tgl.isoformat() if tgl else None, gedung_id, lantai, jam_mulai, jam_selesai, kap_min, jumlah),
+# =====================================
+# LOGIN
+# Username bebas; password tetap untuk demonstrasi.
+# =====================================
+peran_sistem = ["Mahasiswa", "Admin PBM"]
+
+if "sudah_login" not in st.session_state:
+    st.session_state.sudah_login = False
+
+if st.session_state.sudah_login and "peran_pengguna" not in st.session_state:
+    st.session_state.sudah_login = False
+
+if st.session_state.sudah_login and st.session_state.get("peran_pengguna") not in peran_sistem:
+    st.session_state.sudah_login = False
+    st.session_state.pop("nama_pengguna", None)
+    st.session_state.pop("peran_pengguna", None)
+
+if not st.session_state.sudah_login:
+    st.title("🏫 UNITY Room Finder")
+    st.write("Temukan ruang kelas yang tepat, sesuai lokasi dan jadwal Anda.")
+    st.caption(
+        "Akun demonstrasi: username bebas · pilih peran · password **1234**"
     )
-    conn.commit()
-    conn.close()
 
-def load_df(sql, params=()):
-    conn = get_conn()
-    df = pd.read_sql_query(sql, conn, params=params)
-    conn.close()
-    return df
+    tab_login, tab_pemulihan = st.tabs(["Login", "Lupa Password?"])
 
-# ---------------- App ----------------
-init_db()
+    with tab_login:
+        with st.form("form_login"):
+            nama_pengguna = st.text_input("Username", key="login_username")
+            peran_pengguna = st.selectbox("Peran", peran_sistem)
+            kata_sandi = st.text_input(
+                "Password",
+                type="password",
+                key="login_password"
+            )
+            masuk = st.form_submit_button("Login")
 
-st.set_page_config(page_title="Pencarian Ruang Kelas POLINES", page_icon="🏫", layout="wide")
-st.title("🏫 Selamat Datang — Sistem Informasi Ruang Kelas POLINES")
-st.caption("Temukan ruang kelas yang tersedia dan lihat informasi dosen serta jadwal mata kuliah dalam satu halaman. (Data simulasi)")
+        if masuk:
+            if nama_pengguna.strip() and kata_sandi == "1234":
+                st.session_state.sudah_login = True
+                st.session_state.nama_pengguna = nama_pengguna.strip()
+                st.session_state.peran_pengguna = peran_pengguna
+                st.rerun()
+            else:
+                st.error("Username wajib diisi dan password harus benar.")
 
-conn = get_conn()
-n_gedung = conn.execute("SELECT COUNT(*) c FROM gedung").fetchone()["c"]
-n_ruang = conn.execute("SELECT COUNT(*) c FROM ruang_kelas").fetchone()["c"]
-n_dosen = conn.execute("SELECT COUNT(*) c FROM dosen").fetchone()["c"]
-n_jadwal = conn.execute("SELECT COUNT(*) c FROM jadwal_kuliah").fetchone()["c"]
-conn.close()
+    with tab_pemulihan:
+        st.subheader("Pemulihan Akses")
+        st.write(
+            "Masukkan username untuk melihat petunjuk akses. "
+            "Username boleh berupa nama pilihan Anda."
+        )
+        with st.form("form_pemulihan"):
+            username_pemulihan = st.text_input(
+                "Username",
+                key="recovery_username"
+            )
+            pulihkan = st.form_submit_button("Pulihkan Akses")
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Gedung", n_gedung); m2.metric("Ruang Kelas", n_ruang)
-m3.metric("Dosen", n_dosen); m4.metric("Jadwal Kuliah", n_jadwal)
+        if pulihkan:
+            if username_pemulihan.strip():
+                st.info(
+                    "Aplikasi ini menggunakan satu password bersama untuk "
+                    "semua pengguna dan belum menyimpan akun atau menyediakan "
+                    "verifikasi identitas. Untuk versi demonstrasi ini, "
+                    "gunakan password **1234** pada tab Login."
+                )
+            else:
+                st.error("Masukkan username terlebih dahulu.")
 
-st.divider()
+    st.stop()
 
-# ---- Form pencarian ----
-st.header("🔍 Pencarian Ruang Kelas")
-st.subheader("Kriteria Pencarian")
+# =====================================
+# DATA GEDUNG
+# Jumlah ruang per lantai merupakan data simulasi.
+# =====================================
+gedung = [
+    {
+        "id_gedung": 1, "nama_gedung": "Gedung AB Lama",
+        "kode_ruang": "ABL", "jumlah_lantai": 3,
+        "ruang_per_lantai": 5
+    },
+    {
+        "id_gedung": 2, "nama_gedung": "Gedung AB Baru",
+        "kode_ruang": "ABN", "jumlah_lantai": 3,
+        "ruang_per_lantai": 3
+    },
+    {
+        "id_gedung": 3, "nama_gedung": "Gedung GKT",
+        "kode_ruang": "GKT", "jumlah_lantai": 8,
+        "ruang_per_lantai": 5
+    },
+]
 
-gedung_df = load_df("SELECT * FROM gedung ORDER BY nama_gedung")
-pilihan_gedung = {"Semua Gedung": None}
-for _, r in gedung_df.iterrows():
-    pilihan_gedung[r["nama_gedung"]] = int(r["id"])
+# =====================================
+# DATA RUANG KELAS
+# =====================================
+ruang_kelas = []
+kapasitas_contoh = [30, 35, 40, 45, 50]
+fasilitas_contoh = [
+    "Proyektor",
+    "Proyektor, AC",
+    "Papan tulis",
+    "Papan tulis, AC",
+    "Proyektor, AC"
+]
 
-with st.form("form_cari"):
-    lantai_pil = st.radio(
-        "Pilih Lantai",
-        ["Semua Lantai", "1", "2", "3"],
-        horizontal=True, index=0,
+for data_gedung in gedung:
+    for lantai in range(1, data_gedung["jumlah_lantai"] + 1):
+        for nomor_ruang in range(1, data_gedung["ruang_per_lantai"] + 1):
+            nomor_data = len(ruang_kelas)
+            ruang_kelas.append({
+                "id_ruang": nomor_data + 1,
+                "nama_ruang": (
+                    f"{data_gedung['kode_ruang']}-{lantai}{nomor_ruang:02d}"
+                ),
+                "id_gedung": data_gedung["id_gedung"],
+                "lantai": lantai,
+                "kapasitas": kapasitas_contoh[
+                    nomor_data % len(kapasitas_contoh)
+                ],
+                "fasilitas": fasilitas_contoh[
+                    nomor_data % len(fasilitas_contoh)
+                ]
+            })
+
+# =====================================
+# DATA DOSEN
+# =====================================
+dosen = [
+    {"id_dosen": 1, "nama_dosen": "Dosen A"},
+    {"id_dosen": 2, "nama_dosen": "Dosen B"},
+    {"id_dosen": 3, "nama_dosen": "Dosen C"},
+    {"id_dosen": 4, "nama_dosen": "Dosen D"},
+    {"id_dosen": 5, "nama_dosen": "Dosen E"},
+    {"id_dosen": 6, "nama_dosen": "Dosen F"},
+    {"id_dosen": 7, "nama_dosen": "Dosen G"},
+    {"id_dosen": 8, "nama_dosen": "Dosen H"},
+    {"id_dosen": 9, "nama_dosen": "Dosen I"},
+    {"id_dosen": 10, "nama_dosen": "Dosen J"},
+]
+
+# =====================================
+# DATA JADWAL KULIAH
+# Hari menggunakan nama hari Indonesia
+# =====================================
+jadwal_kuliah = [
+    {
+        "id_jadwal": 1, "id_ruang": 1,
+        "hari": "Senin", "mulai": time(8, 0),
+        "selesai": time(10, 0),
+        "mata_kuliah": "Pengantar Bisnis",
+        "id_dosen": 1
+    },
+    {
+        "id_jadwal": 2, "id_ruang": 2,
+        "hari": "Senin", "mulai": time(10, 0),
+        "selesai": time(12, 0),
+        "mata_kuliah": "Manajemen",
+        "id_dosen": 2
+    },
+    {
+        "id_jadwal": 3, "id_ruang": 4,
+        "hari": "Selasa", "mulai": time(8, 0),
+        "selesai": time(12, 0),
+        "mata_kuliah": "Administrasi Bisnis",
+        "id_dosen": 3
+    },
+    {
+        "id_jadwal": 4, "id_ruang": 3,
+        "hari": "Rabu", "mulai": time(13, 0),
+        "selesai": time(15, 0),
+        "mata_kuliah": "Komunikasi Bisnis",
+        "id_dosen": 1
+    },
+    {
+        "id_jadwal": 5, "id_ruang": 6,
+        "hari": "Kamis", "mulai": time(9, 0),
+        "selesai": time(11, 0),
+        "mata_kuliah": "Kewirausahaan",
+        "id_dosen": 2
+    },
+]
+
+# =====================================
+# MATRIKS IZIN TINDAKAN
+# =====================================
+matriks_izin = [
+    {
+        "Tindakan": "Login ke sistem",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Melihat dashboard utama",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Mencari ruang kelas kosong",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Melihat detail dan kapasitas ruang",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Melihat jadwal penggunaan ruang",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Mengajukan peminjaman ruang kelas",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Tidak",
+    },
+    {
+        "Tindakan": "Melihat status pengajuan ruang kelas",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Membatalkan pengajuan / peminjaman ruang",
+        "Mahasiswa": "Boleh",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Memverifikasi dan menyetujui / menolak pengajuan",
+        "Mahasiswa": "Tidak",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Mengelola data ruang kelas (tambah, ubah, hapus ruang)",
+        "Mahasiswa": "Tidak",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Mengelola jadwal kuliah rutin & pemblokiran ruang",
+        "Mahasiswa": "Tidak",
+        "Admin PBM": "Boleh",
+    },
+    {
+        "Tindakan": "Melihat dan mengunduh laporan rekapitulasi peminjaman",
+        "Mahasiswa": "Tidak",
+        "Admin PBM": "Boleh",
+    },
+]
+
+nama_hari = [
+    "Senin", "Selasa", "Rabu", "Kamis",
+    "Jumat", "Sabtu", "Minggu"
+]
+
+# =====================================
+# NAVIGASI DAN TAMPILAN
+# =====================================
+def status_ruang_pada_waktu(hari, jam_mulai, jam_selesai):
+    status = []
+    for ruang in ruang_kelas:
+        data_gedung = next(
+            item for item in gedung
+            if item["id_gedung"] == ruang["id_gedung"]
+        )
+        terpakai = any(
+            jadwal["id_ruang"] == ruang["id_ruang"]
+            and jadwal["hari"] == hari
+            and jam_mulai < jadwal["selesai"]
+            and jam_selesai > jadwal["mulai"]
+            for jadwal in jadwal_kuliah
+        )
+        status.append({
+            "Nama Ruang": ruang["nama_ruang"],
+            "Gedung": data_gedung["nama_gedung"],
+            "Status": "Sedang digunakan" if terpakai else "Tersedia"
+        })
+    return status
+
+
+with st.sidebar:
+    st.title("🏫 UNITY")
+    st.caption(f"Masuk sebagai **{st.session_state.nama_pengguna}**")
+    st.caption(f"Peran: **{st.session_state.peran_pengguna}**")
+    halaman = st.radio(
+        "Navigasi",
+        [
+            "Dashboard",
+            "Cari Ruang",
+            "Data Ruang",
+            "Jadwal Kuliah",
+            "Data Dosen",
+            "Tentang Sistem"
+        ],
+        label_visibility="collapsed"
     )
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        gedung_pil = st.selectbox("Pilih Gedung", list(pilihan_gedung.keys()))
-    with c2:
-        jam_m = st.text_input("Jam mulai", value="10:00")
-    with c3:
-        kap_min = st.number_input("Kapasitas minimal mahasiswa", min_value=0, value=20, step=1)
-    c4, c5 = st.columns(2)
-    with c4:
-        tgl = st.date_input("Tanggal penggunaan", value=date.today())
-    with c5:
-        jam_s = st.text_input("Jam selesai", value="12:00")
-    cari = st.form_submit_button("🔎 Cari Ruang Kelas", type="primary", use_container_width=True)
+    st.divider()
+    if st.button("Logout", use_container_width=True):
+        st.session_state.sudah_login = False
+        st.session_state.pop("nama_pengguna", None)
+        st.session_state.pop("peran_pengguna", None)
+        st.rerun()
 
-if cari:
-    if jam_m >= jam_s:
-        st.error("Jam mulai harus lebih kecil dari jam selesai.")
+if halaman == "Dashboard":
+    st.title("📊 Dashboard Ruang Kelas")
+    st.write(
+        "Ringkasan ketersediaan ruang berdasarkan tanggal dan waktu "
+        "yang dipilih."
+    )
+
+    kolom_tanggal, kolom_mulai, kolom_selesai = st.columns(3)
+    with kolom_tanggal:
+        tanggal_dashboard = st.date_input(
+            "Tanggal",
+            value=date.today(),
+            key="dashboard_tanggal"
+        )
+    with kolom_mulai:
+        mulai_dashboard = st.time_input(
+            "Jam mulai",
+            value=time(10, 0),
+            key="dashboard_mulai"
+        )
+    with kolom_selesai:
+        selesai_dashboard = st.time_input(
+            "Jam selesai",
+            value=time(12, 0),
+            key="dashboard_selesai"
+        )
+
+    if mulai_dashboard >= selesai_dashboard:
+        st.warning("Jam selesai harus lebih akhir daripada jam mulai.")
     else:
-        lantai = None if lantai_pil == "Semua Lantai" else int(lantai_pil)
-        hasil = cari_ruang_kosong(pilihan_gedung[gedung_pil], lantai, tgl, jam_m, jam_s, int(kap_min))
-        simpan_pencarian(pilihan_gedung[gedung_pil], lantai, tgl, jam_m, jam_s, int(kap_min), len(hasil))
-        st.session_state["hasil"] = hasil
-        st.session_state["kriteria"] = f"{HARI_ID[tgl.weekday()]}, {tgl} pukul {jam_m}–{jam_s} | {gedung_pil} | {lantai_pil} | kapasitas ≥ {kap_min}"
+        hari_dashboard = nama_hari[tanggal_dashboard.weekday()]
+        status_dashboard = status_ruang_pada_waktu(
+            hari_dashboard, mulai_dashboard, selesai_dashboard
+        )
+        jumlah_tersedia = sum(
+            item["Status"] == "Tersedia" for item in status_dashboard
+        )
+        jumlah_terpakai = len(status_dashboard) - jumlah_tersedia
 
-if "hasil" in st.session_state:
-    hasil = st.session_state["hasil"]
-    st.subheader(f"Hasil pencarian ({st.session_state.get('kriteria', '')})")
-    st.write(f"**{len(hasil)} ruang kosong ditemukan.**")
-    if hasil.empty:
-        st.warning("Tidak ada ruang yang memenuhi kriteria / semua bentrok jadwal.")
-    else:
-        st.dataframe(hasil, hide_index=True, use_container_width=True)
-        with st.expander("Detail ruang yang tersedia"):
-            for _, r in hasil.iterrows():
-                st.markdown(f"- **{r['kode_ruang']}** — {r['nama_ruang']} | {r['nama_gedung']} lantai {r['lantai']} | kapasitas {r['kapasitas']}")
+        st.caption(
+            f"Status untuk {hari_dashboard}, "
+            f"{tanggal_dashboard.strftime('%d-%m-%Y')} · "
+            f"{mulai_dashboard.strftime('%H:%M')}–"
+            f"{selesai_dashboard.strftime('%H:%M')}"
+        )
+        metrik = st.columns(3)
+        with metrik[0]:
+            with st.container(border=True):
+                st.metric("Total Ruang", len(ruang_kelas))
+        with metrik[1]:
+            with st.container(border=True):
+                st.metric("Tersedia", jumlah_tersedia)
+        with metrik[2]:
+            with st.container(border=True):
+                st.metric("Terpakai", jumlah_terpakai)
 
-st.divider()
+        ringkasan_gedung = []
+        for data_gedung in gedung:
+            ruang_gedung = [
+                item for item in status_dashboard
+                if item["Gedung"] == data_gedung["nama_gedung"]
+            ]
+            tersedia_gedung = sum(
+                item["Status"] == "Tersedia" for item in ruang_gedung
+            )
+            ringkasan_gedung.append({
+                "Gedung": data_gedung["nama_gedung"],
+                "Tersedia": tersedia_gedung,
+                "Terpakai": len(ruang_gedung) - tersedia_gedung
+            })
 
-# ---- Dashboard ----
-st.header("📊 Dashboard Ruang Kelas")
-# Hari default = hari dari tanggal hari ini
-hari_ini = HARI_ID[date.today().weekday()]
-if "hasil" in st.session_state:
-    df_pakai = load_df(
-        "SELECT r.kode_ruang, g.nama_gedung FROM ruang_kelas r JOIN gedung g ON g.id=r.gedung_id "
+        st.subheader("Ketersediaan per Gedung")
+        st.bar_chart(
+            ringkasan_gedung,
+            x="Gedung",
+            y=["Tersedia", "Terpakai"],
+            use_container_width=True
+        )
+
+elif halaman == "Cari Ruang":
+    st.title("🔎 Pencarian Ruang Kelas")
+    st.write(
+        "Cari berdasarkan gedung atau nomor ruang, lalu periksa kapasitas, "
+        "jadwal, dan status penggunaan."
     )
-    ruang_terpakai = set(load_df(
-        "SELECT DISTINCT r.kode_ruang FROM jadwal_kuliah j JOIN ruang_kelas r ON r.id=j.ruang_id WHERE j.hari=?", (hari_ini,)
-    )["kode_ruang"])
-    df_pakai["status"] = df_pakai["kode_ruang"].apply(lambda k: "Terpakai" if k in ruang_terpakai else "Tersedia")
+
+    with st.container(border=True):
+        kolom_gedung, kolom_nomor, kolom_lantai = st.columns([1.2, 1, 0.8])
+        with kolom_gedung:
+            pilihan_gedung = st.selectbox(
+                "Nama gedung",
+                ["Semua Gedung"] + [item["nama_gedung"] for item in gedung],
+                key="cari_gedung"
+            )
+        with kolom_nomor:
+            pencarian_ruang = st.text_input(
+                "Nomor / nama ruang",
+                placeholder="Contoh: GKT-203",
+                key="cari_nomor_ruang"
+            ).strip().casefold()
+        if pilihan_gedung == "Semua Gedung":
+            jumlah_lantai_pilihan = max(
+                item["jumlah_lantai"] for item in gedung
+            )
+        else:
+            jumlah_lantai_pilihan = next(
+                item["jumlah_lantai"] for item in gedung
+                if item["nama_gedung"] == pilihan_gedung
+            )
+        with kolom_lantai:
+            pilihan_lantai = st.selectbox(
+                "Lantai",
+                ["Semua Lantai", *range(1, jumlah_lantai_pilihan + 1)],
+                key="cari_lantai"
+            )
+
+        kolom_tanggal, kolom_mulai, kolom_selesai, kolom_kapasitas = st.columns(4)
+        with kolom_tanggal:
+            tanggal = st.date_input(
+                "Tanggal penggunaan",
+                value=date.today(),
+                key="cari_tanggal"
+            )
+        with kolom_mulai:
+            jam_mulai = st.time_input(
+                "Jam mulai",
+                value=time(10, 0),
+                key="cari_mulai"
+            )
+        with kolom_selesai:
+            jam_selesai = st.time_input(
+                "Jam selesai",
+                value=time(12, 0),
+                key="cari_selesai"
+            )
+        with kolom_kapasitas:
+            kapasitas_min = st.number_input(
+                "Kapasitas minimal",
+                min_value=1,
+                max_value=200,
+                value=20,
+                key="cari_kapasitas"
+            )
+
+        kriteria_saat_ini = (
+            pilihan_gedung, pencarian_ruang, pilihan_lantai, tanggal,
+            jam_mulai, jam_selesai, kapasitas_min
+        )
+        cari_ditekan = st.button(
+            "🔍 Cari Ruang Kelas",
+            type="primary",
+            use_container_width=True
+        )
+
+    if cari_ditekan:
+        if jam_mulai >= jam_selesai:
+            st.session_state.pop("hasil_pencarian", None)
+            st.session_state.pop("kriteria_pencarian", None)
+            st.error("Jam selesai harus lebih akhir daripada jam mulai.")
+        else:
+            hari_dicari = nama_hari[tanggal.weekday()]
+            hasil = []
+            for ruang in ruang_kelas:
+                data_gedung = next(
+                    item for item in gedung
+                    if item["id_gedung"] == ruang["id_gedung"]
+                )
+                if (
+                    pilihan_gedung != "Semua Gedung"
+                    and data_gedung["nama_gedung"] != pilihan_gedung
+                ):
+                    continue
+                if pencarian_ruang and pencarian_ruang not in ruang["nama_ruang"].casefold():
+                    continue
+                if (
+                    pilihan_lantai != "Semua Lantai"
+                    and ruang["lantai"] != pilihan_lantai
+                ):
+                    continue
+                if ruang["kapasitas"] < kapasitas_min:
+                    continue
+                sedang_digunakan = any(
+                    jadwal["id_ruang"] == ruang["id_ruang"]
+                    and jadwal["hari"] == hari_dicari
+                    and jam_mulai < jadwal["selesai"]
+                    and jam_selesai > jadwal["mulai"]
+                    for jadwal in jadwal_kuliah
+                )
+                jadwal_hari_ini = [
+                    (
+                        f"{jadwal['mulai'].strftime('%H:%M')}–"
+                        f"{jadwal['selesai'].strftime('%H:%M')} "
+                        f"{jadwal['mata_kuliah']}"
+                    )
+                    for jadwal in jadwal_kuliah
+                    if (
+                        jadwal["id_ruang"] == ruang["id_ruang"]
+                        and jadwal["hari"] == hari_dicari
+                    )
+                ]
+                hasil.append({
+                    "Nama Ruang": ruang["nama_ruang"],
+                    "Gedung": data_gedung["nama_gedung"],
+                    "Lantai": ruang["lantai"],
+                    "Kapasitas": ruang["kapasitas"],
+                    "Fasilitas": ruang["fasilitas"],
+                    "Jadwal hari ini": (
+                        "; ".join(jadwal_hari_ini) if jadwal_hari_ini
+                        else "Tidak ada jadwal"
+                    ),
+                    "Status": (
+                        "Sedang digunakan" if sedang_digunakan else "Tersedia"
+                    )
+                })
+            st.session_state.hasil_pencarian = hasil
+            st.session_state.kriteria_pencarian = kriteria_saat_ini
+
+    if (
+        st.session_state.get("kriteria_pencarian") == kriteria_saat_ini
+        and "hasil_pencarian" in st.session_state
+    ):
+        hasil = st.session_state.hasil_pencarian
+        st.divider()
+        st.subheader("Hasil Pencarian")
+        st.caption(
+            f"{tanggal.strftime('%d-%m-%Y')} · "
+            f"{nama_hari[tanggal.weekday()]} · "
+            f"{jam_mulai.strftime('%H:%M')}–"
+            f"{jam_selesai.strftime('%H:%M')}"
+        )
+        if hasil:
+            tersedia = sum(item["Status"] == "Tersedia" for item in hasil)
+            digunakan = len(hasil) - tersedia
+            st.info(
+                f"{len(hasil)} ruang ditemukan · {tersedia} tersedia · "
+                f"{digunakan} sedang digunakan."
+            )
+            st.dataframe(hasil, use_container_width=True, hide_index=True)
+        else:
+            st.warning("Tidak ditemukan ruang yang sesuai kriteria.")
+
+elif halaman == "Data Ruang":
+    st.title("🏢 Data Ruang Kelas")
+    st.write("Daftar ruang, gedung, lantai, kapasitas, dan fasilitas.")
+    data_ruang = []
+    for ruang in ruang_kelas:
+        data_gedung = next(
+            item for item in gedung
+            if item["id_gedung"] == ruang["id_gedung"]
+        )
+        data_ruang.append({
+            "Nama Ruang": ruang["nama_ruang"],
+            "Gedung": data_gedung["nama_gedung"],
+            "Lantai": ruang["lantai"],
+            "Kapasitas": ruang["kapasitas"],
+            "Fasilitas": ruang["fasilitas"]
+        })
+    st.dataframe(data_ruang, use_container_width=True, hide_index=True)
+
+elif halaman == "Jadwal Kuliah":
+    st.title("🗓️ Jadwal Kuliah")
+    st.write("Jadwal mata kuliah beserta pengajar dan lokasi ruang.")
+    data_jadwal = []
+    for jadwal in jadwal_kuliah:
+        ruang = next(
+            item for item in ruang_kelas
+            if item["id_ruang"] == jadwal["id_ruang"]
+        )
+        data_gedung = next(
+            item for item in gedung
+            if item["id_gedung"] == ruang["id_gedung"]
+        )
+        pengajar = next(
+            item for item in dosen
+            if item["id_dosen"] == jadwal["id_dosen"]
+        )
+        data_jadwal.append({
+            "Hari": jadwal["hari"],
+            "Jam": (
+                f"{jadwal['mulai'].strftime('%H:%M')}–"
+                f"{jadwal['selesai'].strftime('%H:%M')}"
+            ),
+            "Mata Kuliah": jadwal["mata_kuliah"],
+            "Dosen": pengajar["nama_dosen"],
+            "Ruang": ruang["nama_ruang"],
+            "Gedung": data_gedung["nama_gedung"],
+            "Lantai": ruang["lantai"]
+        })
+    st.dataframe(data_jadwal, use_container_width=True, hide_index=True)
+
+elif halaman == "Data Dosen":
+    st.title("👩‍🏫 Data Dosen")
+    st.write("Daftar dosen yang tercatat pada data aplikasi.")
+    st.dataframe(
+        [
+            {"ID Dosen": item["id_dosen"], "Nama Dosen": item["nama_dosen"]}
+            for item in dosen
+        ],
+        use_container_width=True,
+        hide_index=True
+    )
+
 else:
-    df_pakai = load_df(
-        "SELECT r.kode_ruang, g.nama_gedung FROM ruang_kelas r JOIN gedung g ON g.id=r.gedung_id"
+    st.title("ℹ️ Tentang Sistem")
+    st.write(
+        "UNITY Room Finder membantu mencari ruang kelas yang tidak "
+        "memiliki jadwal kuliah pada waktu yang dipilih."
     )
-    df_pakai["status"] = "Tersedia"
-
-ringkas = df_pakai.groupby(["nama_gedung", "status"]).size().reset_index(name="jumlah")
-ringkas = ringkas.pivot_table(index="nama_gedung", columns="status", values="jumlah", fill_value=0)
-for col in ("Tersedia", "Terpakai"):
-    if col not in ringkas.columns:
-        ringkas[col] = 0
-ringkas["Total"] = ringkas["Tersedia"] + ringkas["Terpakai"]
-ringkas = ringkas.reset_index().rename(columns={"nama_gedung": "Gedung"})
-
-total = int(ringkas["Total"].sum())
-tersedia = int(ringkas["Tersedia"].sum())
-terpakai = int(ringkas["Terpakai"].sum())
-d1, d2, d3 = st.columns(3)
-d1.metric("Total Ruang", total); d2.metric("Tersedia", tersedia); d3.metric("Terpakai", terpakai)
-
-g1, g2 = st.columns(2)
-with g1:
-    st.subheader("Grafik Ketersediaan per Gedung")
-    st.bar_chart(ringkas.set_index("Gedung")[["Tersedia", "Terpakai"]])
-with g2:
-    st.subheader("Ringkasan per Gedung")
-    st.dataframe(ringkas[["Gedung", "Total", "Tersedia", "Terpakai"]], hide_index=True)
-
-st.subheader(f"Penggunaan Ruangan — {hari_ini}")
-jadwal_hari = load_df("""
-    SELECT j.jam_mulai || '-' || j.jam_selesai AS Jam, j.mata_kuliah AS "Mata Kuliah",
-           d.nama_dosen AS Dosen, r.kode_ruang AS Ruang, g.nama_gedung AS Gedung, r.lantai AS Lantai
-    FROM jadwal_kuliah j JOIN dosen d ON d.id=j.dosen_id
-    JOIN ruang_kelas r ON r.id=j.ruang_id JOIN gedung g ON g.id=r.gedung_id
-    WHERE j.hari=? ORDER BY j.jam_mulai
-""", (hari_ini,))
-st.dataframe(jadwal_hari, hide_index=True, use_container_width=True)
-
-st.divider()
-
-# ---- Data dosen & jadwal ----
-st.header("Data Dosen dan Jadwal Mata Kuliah")
-tab1, tab2 = st.tabs(["Data Dosen", "Jadwal Mata Kuliah"])
-with tab1:
-    st.dataframe(load_df("SELECT id AS \"ID Dosen\", nama_dosen AS \"Nama Dosen\" FROM dosen"), hide_index=True, use_container_width=True)
-with tab2:
-    st.dataframe(load_df("""
-        SELECT j.hari AS Hari, j.jam_mulai || '-' || j.jam_selesai AS Jam,
-               j.mata_kuliah AS "Mata Kuliah", d.nama_dosen AS Dosen,
-               r.kode_ruang AS Ruang, g.nama_gedung AS Gedung, r.lantai AS Lantai
-        FROM jadwal_kuliah j JOIN dosen d ON d.id=j.dosen_id
-        JOIN ruang_kelas r ON r.id=j.ruang_id JOIN gedung g ON g.id=r.gedung_id
-        ORDER BY j.hari, j.jam_mulai
-    """), hide_index=True, use_container_width=True)
-
-with st.expander("Tentang Sistem dan Cara Kerja Aplikasi"):
-    st.markdown("""
-1. Pilih lantai, gedung, tanggal, jam mulai, jam selesai, dan kapasitas minimum.
-2. Tekan **Cari Ruang Kelas**.
-3. Aplikasi menyaring ruang menurut gedung, lantai, dan kapasitas.
-4. Aplikasi membandingkan hari serta rentang waktu pencarian dengan jadwal mata kuliah di setiap ruang. Ruang ditampilkan jika tidak ada jadwal yang bertabrakan.
-
-**Aturan bentrokan jadwal:** Jadwal dianggap bentrok jika waktu pencarian dimulai sebelum jadwal kuliah selesai dan berakhir setelah jadwal kuliah dimulai. Jadwal yang tepat bersebelahan tanpa tumpang tindih tidak dianggap bentrok.
-""")
-
-with st.expander("Ringkasan Data Aplikasi"):
-    st.markdown("""
-- Gedung: 3 data contoh
-- Ruang kelas: 24 data contoh
-- Dosen: 10 data contoh
-- Jadwal kuliah: 5 data contoh
-- Pengguna: 1 data contoh
-- Tabel `pencarian_kelas` mencatat setiap pencarian yang dilakukan pengguna.
-""")
-
-st.caption("Catatan: Data di atas adalah data simulasi, bukan jadwal resmi POLINES.")
+    st.subheader("Matriks Izin Tindakan")
+    st.dataframe(matriks_izin, use_container_width=True, hide_index=True)
+    st.subheader("Cara kerja pencarian")
+    st.markdown(
+        """
+        1. Pilih gedung, lantai, tanggal, jam penggunaan, dan kapasitas minimum.
+        2. Tekan **Cari Ruang Kelas**.
+        3. Sistem menyaring ruang berdasarkan lokasi dan kapasitas.
+        4. Ruang yang memiliki jadwal bertabrakan pada hari dan waktu tersebut
+           tidak ditampilkan sebagai ruang tersedia.
+        """
+    )
+    st.subheader("Aturan bentrokan")
+    st.write(
+        "Jadwal bentrok jika waktu pencarian dimulai sebelum jadwal kuliah "
+        "selesai dan berakhir setelah jadwal kuliah dimulai. Jadwal yang "
+        "bersebelahan tanpa tumpang tindih tidak dianggap bentrok."
+    )
+    st.subheader("Sumber dan batasan data")
+    st.warning(
+        "Data gedung, ruang, dosen, dan jadwal merupakan data simulasi, "
+        "bukan data resmi UNITY. Jadwal berulang berdasarkan hari dalam "
+        "minggu dan belum memperhitungkan kalender akademik atau hari libur."
+    )
+    st.caption(
+        f"{len(gedung)} gedung · {len(ruang_kelas)} ruang · "
+        f"{len(dosen)} dosen · {len(jadwal_kuliah)} jadwal contoh"
+    )
