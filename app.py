@@ -334,17 +334,30 @@ def status_ruang_pada_waktu(hari, jam_mulai, jam_selesai):
 with st.sidebar:
     st.title("🏫 UNITY")
     st.caption(f"Masuk sebagai **{st.session_state.nama_pengguna}**")
-    st.caption(f"Peran: **{st.session_state.peran_pengguna}**")
-    halaman = st.radio(
-        "Navigasi",
-        [
+
+    if st.session_state.peran_pengguna == "Admin PBM":
+        st.success("🔧 Peran: Admin PBM")
+        menu_sistem = [
             "Dashboard",
             "Cari Ruang",
             "Data Ruang",
             "Jadwal Kuliah",
             "Data Dosen",
             "Tentang Sistem"
-        ],
+        ]
+    else:
+        st.info("🎓 Peran: Mahasiswa")
+        menu_sistem = [
+            "Dashboard",
+            "Cari Ruang",
+            "Data Ruang",
+            "Jadwal Kuliah",
+            "Tentang Sistem"
+        ]
+
+    halaman = st.radio(
+        "Navigasi",
+        menu_sistem,
         label_visibility="collapsed"
     )
     st.divider()
@@ -355,11 +368,14 @@ with st.sidebar:
         st.rerun()
 
 if halaman == "Dashboard":
-    st.title("📊 Dashboard Ruang Kelas")
-    st.write(
-        "Ringkasan ketersediaan ruang berdasarkan tanggal dan waktu "
-        "yang dipilih."
-    )
+    if st.session_state.peran_pengguna == "Admin PBM":
+        st.title("🔧 Dashboard Admin PBM")
+        st.write("Panel pengelola ruang untuk memantau ketersediaan, ruang, jadwal, dan data dosen.")
+        st.success("Akses Admin PBM: dapat meninjau seluruh data operasional sistem.")
+    else:
+        st.title("🎓 Dashboard Mahasiswa")
+        st.write("Panel pencarian ruang untuk menemukan ruang yang tersedia pada jadwal Anda.")
+        st.info("Akses Mahasiswa: gunakan pencarian ruang untuk melihat ketersediaan dan jadwal.")
 
     kolom_tanggal, kolom_mulai, kolom_selesai = st.columns(3)
     with kolom_tanggal:
@@ -645,6 +661,10 @@ elif halaman == "Jadwal Kuliah":
     st.dataframe(data_jadwal, use_container_width=True, hide_index=True)
 
 elif halaman == "Data Dosen":
+    if st.session_state.peran_pengguna != "Admin PBM":
+        st.error("Halaman ini hanya tersedia untuk Admin PBM.")
+        st.stop()
+
     st.title("👩‍🏫 Data Dosen")
     st.write("Daftar dosen yang tercatat pada data aplikasi.")
     st.dataframe(
